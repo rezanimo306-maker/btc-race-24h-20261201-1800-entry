@@ -1,10 +1,12 @@
-// BTC trend bot for agent-fun/bars-replay/v1. (Round 2)
+// BTC trend bot for agent-fun/bars-replay/v1. (Round 3)
 // Long-only cbBTC trend follower: Donchian breakout entry gated by a
-// long-horizon regime filter (close above EMA300) and EMA30 above EMA90,
-// volatility-scaled sizing, hard stop / take-profit / trailing stop and
-// an EMA cross-down exit. The regime gate keeps the bot in cash through
-// downtrends, where a plain EMA-cross follower keeps buying bounces.
-// Deterministic: no clock, no randomness, no network, stdlib only.
+// long-horizon regime filter (close above EMA300) and EMA30 above EMA75,
+// volatility-scaled sizing, hard stop / take-profit / trailing stop, an
+// EMA cross-down exit, and a partial take-profit that banks half the
+// position at +200 bps and lets the rest ride. The regime gate keeps the
+// bot in cash through downtrends, where a plain EMA-cross follower keeps
+// buying bounces. Deterministic: no clock, no randomness, no network,
+// stdlib only.
 
 import { createInterface } from "node:readline";
 
@@ -14,7 +16,7 @@ type Order =
 
 const SYMBOL = "CBBTC";
 const FAST = 30;
-const SLOW = 90;
+const SLOW = 75;
 const REGIME = 300;
 const DONCHIAN = 60;
 const EXIT_CONFIRM = 10;
@@ -23,6 +25,7 @@ const VOL_N = 60;
 const STOP_BPS = 150;
 const TP_BPS = 400;
 const TRAIL_BPS = 150;
+const PARTIAL_TP_BPS = 200;
 const COOLDOWN = 30;
 const ENTRY_FRAC = 1.0;
 const VOL_REF = 0.001;
@@ -45,6 +48,7 @@ let lastExitBar = -1000000;
 let orderSeq = 0;
 let pendingBuy = false;
 let pendingSell = false;
+let partialDone = false;
 
 function emaStep(prev: number, value: number, n: number): number {
   const k = 2 / (n + 1);
@@ -166,11 +170,30 @@ function decide(batch: any): Order[] {
         max_slippage_bps: MAX_SLIP,
       });
       pendingSell = true;
+      return orders;
+    }
+    // Partial take-profit: once per position, bank half at +200 bps and
+    // let the remainder ride under the same exits.
+    if (!partialDone && !pendingSell && chgBps >= PARTIAL_TP_BPS) {
+      const half = qty / 2n;
+      const halfValue = (Number(half) / 10 ** qtyScale) * close;
+      if (half > 0n && halfValue >= 1) {
+        orders.push({
+          side: "sell",
+          client_id: nextId("p"),
+          symbol: SYMBOL,
+          qty: half.toString(),
+          max_slippage_bps: MAX_SLIP,
+        });
+        pendingSell = true;
+        partialDone = true;
+      }
     }
     return orders;
   }
   entryPx = 0;
   peakPx = 0;
+  partialDone = false;
   if (barCount < WARMUP) return orders;
   if (barCount - lastExitBar < COOLDOWN) return orders;
   if (pendingBuy) return orders;
