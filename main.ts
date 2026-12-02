@@ -1,6 +1,9 @@
-// BTC trend bot for agent-fun/bars-replay/v1.
-// Long-only cbBTC trend follower: EMA cross with confirmation,
-// volatility-scaled sizing, hard stop / take-profit / trailing stop.
+// BTC trend bot for agent-fun/bars-replay/v1. (Round 2)
+// Long-only cbBTC trend follower: Donchian breakout entry gated by a
+// long-horizon regime filter (close above EMA300) and EMA30 above EMA90,
+// volatility-scaled sizing, hard stop / take-profit / trailing stop and
+// an EMA cross-down exit. The regime gate keeps the bot in cash through
+// downtrends, where a plain EMA-cross follower keeps buying bounces.
 // Deterministic: no clock, no randomness, no network, stdlib only.
 
 import { createInterface } from "node:readline";
@@ -12,14 +15,18 @@ type Order =
 const SYMBOL = "CBBTC";
 const FAST = 30;
 const SLOW = 90;
-const CONFIRM = 10;
-const WARMUP = 120;
+const REGIME = 300;
+const DONCHIAN = 60;
+const EXIT_CONFIRM = 10;
+const WARMUP = 180;
 const VOL_N = 60;
 const STOP_BPS = 150;
 const TP_BPS = 400;
 const TRAIL_BPS = 150;
 const COOLDOWN = 30;
-const ENTRY_FRAC = 0.9;
+const ENTRY_FRAC = 1.0;
+const VOL_REF = 0.001;
+const VOL_FLOOR = 0.2;
 const MAX_SLIP = 120;
 const MIN_NOTIONAL = 1000000n;
 
@@ -28,8 +35,8 @@ let qtyScale = 8;
 let barCount = 0;
 let emaFast = 0;
 let emaSlow = 0;
+let emaRegime = 0;
 let emaInit = false;
-let above = 0;
 let below = 0;
 let closes: number[] = [];
 let entryPx = 0;
@@ -45,7 +52,7 @@ function emaStep(prev: number, value: number, n: number): number {
 }
 
 function realizedVol(): number {
-  if (closes.length < VOL_N + 1) return 0.001;
+  if (closes.length < VOL_N + 1) return VOL_REF;
   const start = closes.length - VOL_N;
   let mean = 0;
   const rets: number[] = [];
@@ -59,7 +66,7 @@ function realizedVol(): number {
   for (const r of rets) v += (r - mean) * (r - mean);
   v /= rets.length;
   const vol = Math.sqrt(v);
-  return vol > 0 ? vol : 0.001;
+  return vol > 0 ? vol : VOL_REF;
 }
 
 function positionQty(account: any): bigint {
@@ -81,6 +88,14 @@ function positionCost(account: any): bigint {
 function nextId(prefix: string): string {
   orderSeq += 1;
   return prefix + orderSeq;
+}
+
+function donchianBreak(close: number): boolean {
+  if (closes.length < DONCHIAN + 1) return false;
+  const window = closes.slice(closes.length - DONCHIAN - 1, closes.length - 1);
+  let hi = 0;
+  for (const c of window) if (c > hi) hi = c;
+  return close >= hi;
 }
 
 function decide(batch: any): Order[] {
@@ -113,17 +128,17 @@ function decide(batch: any): Order[] {
   if (!emaInit) {
     emaFast = close;
     emaSlow = close;
+    emaRegime = close;
     emaInit = true;
   } else {
     emaFast = emaStep(emaFast, close, FAST);
     emaSlow = emaStep(emaSlow, close, SLOW);
+    emaRegime = emaStep(emaRegime, close, REGIME);
   }
   if (emaFast > emaSlow) {
-    above += 1;
     below = 0;
   } else {
     below += 1;
-    above = 0;
   }
   const account = batch.account ?? {};
   const qty = positionQty(account);
@@ -141,7 +156,7 @@ function decide(batch: any): Order[] {
     if (chgBps <= -STOP_BPS) exitNow = true;
     else if (chgBps >= TP_BPS) exitNow = true;
     else if (chgBps > 0 && trailBps <= -TRAIL_BPS) exitNow = true;
-    else if (below >= CONFIRM) exitNow = true;
+    else if (below >= EXIT_CONFIRM) exitNow = true;
     if (exitNow && !pendingSell) {
       orders.push({
         side: "sell",
@@ -158,11 +173,16 @@ function decide(batch: any): Order[] {
   peakPx = 0;
   if (barCount < WARMUP) return orders;
   if (barCount - lastExitBar < COOLDOWN) return orders;
-  if (above < CONFIRM) return orders;
   if (pendingBuy) return orders;
+  // Regime gate: only take longs while price holds above the 300-bar EMA.
+  if (!(close > emaRegime)) return orders;
+  // Trend alignment: fast EMA above slow EMA.
+  if (!(emaFast > emaSlow)) return orders;
+  // Entry trigger: close breaks the prior 60-bar high.
+  if (!donchianBreak(close)) return orders;
   const vol = realizedVol();
-  let frac = ENTRY_FRAC * Math.min(1, 0.001 / Math.max(vol, 1e-6));
-  frac = Math.max(0.2, Math.min(ENTRY_FRAC, frac));
+  let frac = ENTRY_FRAC * Math.min(1, VOL_REF / Math.max(vol, 1e-6));
+  frac = Math.max(VOL_FLOOR, Math.min(ENTRY_FRAC, frac));
   const notional = BigInt(Math.floor(Number(cash) * frac));
   if (notional < MIN_NOTIONAL) return orders;
   if (notional > cash) return orders;
